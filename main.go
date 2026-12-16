@@ -11,8 +11,10 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,7 +22,8 @@ import (
 	"time"
 )
 
-var Version = "1.5.0"
+var Version = "1.6.0"
+
 const RepoName = "TarsRAGFlow"
 
 type Client struct {
@@ -31,7 +34,7 @@ type Client struct {
 
 func NewClient(endpoint, apiKey string) *Client {
 	if endpoint == "" {
-		endpoint = "https://api.example.com"
+		endpoint = "http://127.0.0.1:9380"
 	}
 	if !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") {
 		endpoint = "https://" + endpoint
@@ -53,11 +56,16 @@ func NewClient(endpoint, apiKey string) *Client {
 func (c *Client) req(ctx context.Context, method, path string, body interface{}) (map[string]interface{}, error) {
 	var bodyR io.Reader
 	if body != nil {
-		b, _ := json.Marshal(body)
+		b, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
 		bodyR = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.Endpoint+path, bodyR)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	if c.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.APIKey)
 	}
@@ -65,14 +73,16 @@ func (c *Client) req(ctx context.Context, method, path string, body interface{})
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := c.Client.Do(req)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		b, _ := io.ReadAll(resp.Body)
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(b))
 	}
 	var result map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&result); err != nil {
 		return map[string]interface{}{"raw": "non-JSON response"}, nil
 	}
 	return result, nil
@@ -94,15 +104,21 @@ func main() {
 	}
 	cfg := loadConfig()
 	if cfg["endpoint"] == "" {
-		log.Printf("[%s] 警告：未配置上游地址，使用默认地址", RepoName)
+		log.Printf("[%s] 未配置上游地址，使用默认地址 http://127.0.0.1:9380", RepoName)
 	}
 	if cfg["api_key"] == "" {
-		log.Printf("[%s] 警告：未配置 API 密钥，部分接口可能无法访问", RepoName)
+		log.Printf("[%s] 未配置 API 密钥，部分接口可能无法访问", RepoName)
 	}
 	client := NewClient(cfg["endpoint"], cfg["api_key"])
-	log.Printf("[%s] starting v%s endpoint=%s", RepoName, Version, cfg["endpoint"])
+	log.Printf("[%s] starting v%s endpoint=%s", RepoName, Version, client.Endpoint)
 	mode := os.Getenv("TARS_MCP_MODE")
-	if mode == "" { mode = "stdio" }
+	if mode == "" {
+		mode = "stdio"
+	}
+	if mode == "stdio" {
+		runStdioServer(client)
+		return
+	}
 	srv := &http.Server{Addr: ":8080", ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second}
 	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) { withClient(client, healthHandler)(w, r) })
 	http.HandleFunc("/tools", func(w http.ResponseWriter, r *http.Request) { withClient(client, toolsHandler)(w, r) })
@@ -126,10 +142,6 @@ func main() {
 			log.Printf("[%s] shutdown error: %v", RepoName, err)
 		}
 	}()
-	if mode == "stdio" {
-		runStdioServer(client)
-		return
-	}
 	log.Printf("[%s] HTTP listening on %s", RepoName, srv.Addr)
 	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("server error: %v", err)
@@ -144,7 +156,7 @@ var (
 
 func genRequestID() string {
 	b := make([]byte, 8)
-	rand.Read(b)
+	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
 }
 
@@ -169,13 +181,17 @@ func loggingMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		reqID := r.Header.Get("X-Request-ID")
-		if reqID == "" { reqID = genRequestID() }
+		if reqID == "" {
+			reqID = genRequestID()
+		}
 		w.Header().Set("X-Request-ID", reqID)
 		rr := &responseRecorder{ResponseWriter: w, status: http.StatusOK}
 		next(rr, r)
 		log.Printf("[%s] reqID=%s %s %s -> %d (%d bytes, %v)", RepoName, reqID, r.Method, r.URL.Path, rr.status, rr.size, time.Since(start))
 		reqCounter.Add(1)
-		if rr.status >= 400 { errCounter.Add(1) }
+		if rr.status >= 400 {
+			errCounter.Add(1)
+		}
 	}
 }
 
@@ -216,7 +232,9 @@ var globalLimiter = newRateLimiter(60, time.Minute)
 func rateLimitMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ip := r.RemoteAddr
-		if idx := strings.Index(ip, ":"); idx != -1 { ip = ip[:idx] }
+		if idx := strings.Index(ip, ":"); idx != -1 {
+			ip = ip[:idx]
+		}
 		if !globalLimiter.allow(ip) {
 			limitCounter.Add(1)
 			w.WriteHeader(http.StatusTooManyRequests)
@@ -233,7 +251,10 @@ func withClient(client *Client, fn func(http.ResponseWriter, *http.Request, *Cli
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-		if r.Method == http.MethodOptions { w.WriteHeader(http.StatusNoContent); return }
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		fn(w, r, client)
@@ -244,36 +265,155 @@ func healthHandler(w http.ResponseWriter, r *http.Request, client *Client) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	up := map[string]interface{}{"healthy": false}
-	if _, err := client.req(ctx, "GET", "/health", nil); err == nil { up["healthy"] = true }
+	if _, err := client.req(ctx, "GET", "/health", nil); err == nil {
+		up["healthy"] = true
+	}
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
 		"status": "ok", "version": Version, "name": RepoName, "upstream": up,
 		"time": time.Now().UTC().Format(time.RFC3339),
 	})
 }
 
+type toolDef struct {
+	Name        string                 `json:"name"`
+	Description string                 `json:"description"`
+	InputSchema map[string]interface{} `json:"inputSchema"`
+}
+
+func toolSpecs() []toolDef {
+	prop := func(t, desc string) map[string]interface{} {
+		return map[string]interface{}{"type": t, "description": desc}
+	}
+	return []toolDef{
+		{"ragflow_datasets", "列出 RAGFlow 知识库数据集（GET /api/v1/datasets）", map[string]interface{}{
+			"type": "object",
+			"properties": map[string]interface{}{
+				"page": prop("number", "页码（默认 1）"), "page_size": prop("number", "每页数量（默认 100）"),
+				"name": prop("string", "按名称过滤（可选）"),
+			},
+		}},
+		{"ragflow_retrieve", "从 RAGFlow 知识库检索片段（POST /api/v1/retrieval，dataset_ids 数组）", map[string]interface{}{
+			"type": "object",
+			"properties": map[string]interface{}{
+				"dataset_id": prop("string", "数据集 ID"), "question": prop("string", "检索问题"),
+				"top_k":                prop("number", "返回片段数（默认 6）"),
+				"similarity_threshold": prop("number", "相似度阈值（默认 0.2）"),
+				"keyword":              prop("boolean", "是否启用关键词匹配"),
+			},
+			"required": []string{"dataset_id", "question"},
+		}},
+		{"ragflow_chat", "与 RAGFlow 知识库对话：传 chat_id 调 /api/v1/chats/{chat_id}/completions；只传 dataset_id 时走真实检索回退", map[string]interface{}{
+			"type": "object",
+			"properties": map[string]interface{}{
+				"dataset_id": prop("string", "数据集 ID（未提供 chat_id 时使用）"),
+				"chat_id":    prop("string", "对话助手 ID（RAGFlow 控制台创建）"),
+				"session_id": prop("string", "会话 ID（可选）"),
+				"question":   prop("string", "用户问题"),
+				"top_k":      prop("number", "检索回退 top_k（可选）"),
+			},
+			"required": []string{"question"},
+		}},
+	}
+}
+
 func toolsHandler(w http.ResponseWriter, r *http.Request, client *Client) {
-	_ = json.NewEncoder(w).Encode(map[string]interface{}{
-		"tools": []map[string]interface{}{
-		{
-			"name":        "ragflow_datasets",
-			"description": "List knowledge base datasets",
-			"inputSchema": map[string]interface{}{
-				"type":       "object",
-				"properties": map[string]interface{}{},
-				"required":   []interface{}{},
-			},
-		},
-		{
-			"name":        "ragflow_chat",
-			"description": "Chat with a RAGFlow knowledge base",
-			"inputSchema": map[string]interface{}{
-				"type":       "object",
-				"properties": map[string]interface{}{"dataset_id": map[string]interface{}{"type": "string", "description": "Parameter dataset_id"}, "question": map[string]interface{}{"type": "string", "description": "Parameter question"}},
-				"required":   []interface{}{"dataset_id", "question"},
-			},
-		},
-		},
-	})
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{"tools": toolSpecs()})
+}
+
+func getString(args map[string]interface{}, key string) string {
+	if v, ok := args[key].(string); ok {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+func getInt(args map[string]interface{}, key string, def, min, max int) int {
+	v, ok := args[key].(float64)
+	if !ok {
+		return def
+	}
+	n := int(v)
+	if n < min {
+		return min
+	}
+	if n > max {
+		return max
+	}
+	return n
+}
+
+func retrieve(ctx context.Context, client *Client, datasetIDs []interface{}, question string, args map[string]interface{}) (map[string]interface{}, error) {
+	body := map[string]interface{}{
+		"question":             question,
+		"dataset_ids":          datasetIDs,
+		"top_k":                getInt(args, "top_k", 6, 1, 100),
+		"similarity_threshold": 0.2,
+	}
+	if v, ok := args["similarity_threshold"].(float64); ok {
+		body["similarity_threshold"] = v
+	}
+	if kw, ok := args["keyword"].(bool); ok {
+		body["keyword"] = kw
+	}
+	return client.req(ctx, http.MethodPost, "/api/v1/retrieval", body)
+}
+
+func callTool(ctx context.Context, client *Client, tool string, args map[string]interface{}) (map[string]interface{}, error) {
+	if args == nil {
+		args = map[string]interface{}{}
+	}
+	switch tool {
+	case "ragflow_datasets":
+		q := url.Values{}
+		q.Set("page", strconv.Itoa(getInt(args, "page", 1, 1, 10000)))
+		q.Set("page_size", strconv.Itoa(getInt(args, "page_size", 100, 1, 1000)))
+		if name := getString(args, "name"); name != "" {
+			q.Set("name", name)
+		}
+		return client.req(ctx, http.MethodGet, "/api/v1/datasets?"+q.Encode(), nil)
+	case "ragflow_retrieve":
+		datasetID := getString(args, "dataset_id")
+		question := getString(args, "question")
+		if datasetID == "" || question == "" {
+			return nil, fmt.Errorf("缺少参数：dataset_id 或 question")
+		}
+		return retrieve(ctx, client, []interface{}{datasetID}, question, args)
+	case "ragflow_chat":
+		question := getString(args, "question")
+		if question == "" {
+			return nil, fmt.Errorf("缺少参数：question")
+		}
+		if chatID := getString(args, "chat_id"); chatID != "" {
+			body := map[string]interface{}{"question": question, "stream": false}
+			if sid := getString(args, "session_id"); sid != "" {
+				body["session_id"] = sid
+			}
+			return client.req(ctx, http.MethodPost, "/api/v1/chats/"+url.PathEscape(chatID)+"/completions", body)
+		}
+		datasetID := getString(args, "dataset_id")
+		if datasetID == "" {
+			return nil, fmt.Errorf("缺少参数：chat_id 或 dataset_id")
+		}
+		res, err := retrieve(ctx, client, []interface{}{datasetID}, question, args)
+		if err != nil {
+			return nil, err
+		}
+		out := map[string]interface{}{"mode": "retrieval_fallback", "result": res}
+		if chunks, ok := res["chunks"].([]interface{}); ok && len(chunks) > 0 {
+			parts := make([]string, 0, len(chunks))
+			for _, c := range chunks {
+				if m, ok := c.(map[string]interface{}); ok {
+					if txt, _ := m["content"].(string); txt != "" {
+						parts = append(parts, txt)
+					}
+				}
+			}
+			out["answer"] = strings.Join(parts, "\n\n")
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("不认识工具：%s", tool)
+	}
 }
 
 func invokeHandler(w http.ResponseWriter, r *http.Request, client *Client) {
@@ -282,38 +422,30 @@ func invokeHandler(w http.ResponseWriter, r *http.Request, client *Client) {
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"error": "只接受 POST 请求"})
 		return
 	}
-	var req struct { Tool string `json:"tool"`; Params map[string]interface{} `json:"params"` }
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	var req struct {
+		Tool   string                 `json:"tool"`
+		Params map[string]interface{} `json:"params"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"error": fmt.Sprintf("解析失败：%v", err)})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
-	switch req.Tool {
-	case "ragflow_datasets":
-		result, err := client.req(ctx, "GET", "/api/datasets", nil)
-		if err != nil {
+	result, err := callTool(ctx, client, req.Tool, req.Params)
+	if err != nil {
+		msg := err.Error()
+		if strings.HasPrefix(msg, "缺少参数") || strings.HasPrefix(msg, "不认识工具") {
+			w.WriteHeader(http.StatusBadRequest)
+		} else {
 			w.WriteHeader(http.StatusBadGateway)
-			_ = json.NewEncoder(w).Encode(map[string]interface{}{"error": fmt.Sprintf("调用失败：%v", err)})
-			return
+			msg = "调用失败：" + msg
 		}
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{"result": result})
-	case "ragflow_chat":
-		if req.Params["dataset_id"] == nil { w.WriteHeader(http.StatusBadRequest); _ = json.NewEncoder(w).Encode(map[string]interface{}{"error": "缺少参数：dataset_id"}); return }
-		if req.Params["question"] == nil { w.WriteHeader(http.StatusBadRequest); _ = json.NewEncoder(w).Encode(map[string]interface{}{"error": "缺少参数：question"}); return }
-		body := map[string]interface{}{"dataset_id": req.Params["dataset_id"], "question": req.Params["question"]}
-		result, err := client.req(ctx, "POST", "/api/chats", body)
-		if err != nil {
-			w.WriteHeader(http.StatusBadGateway)
-			_ = json.NewEncoder(w).Encode(map[string]interface{}{"error": fmt.Sprintf("调用失败：%v", err)})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{"result": result})
-	default:
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]interface{}{"error": fmt.Sprintf("不认识工具：%s", req.Tool)})
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"error": msg})
+		return
 	}
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{"result": result})
 }
 
 func runStdioServer(client *Client) {
@@ -322,46 +454,44 @@ func runStdioServer(client *Client) {
 	enc := json.NewEncoder(os.Stdout)
 	for {
 		var msg map[string]interface{}
-		if err := dec.Decode(&msg); err != nil { return }
-		id := msg["id"]
+		if err := dec.Decode(&msg); err != nil {
+			return
+		}
+		id, hasID := msg["id"]
 		method, _ := msg["method"].(string)
-		var result map[string]interface{}
+		if !hasID {
+			continue
+		}
 		switch method {
+		case "initialize":
+			_ = enc.Encode(map[string]interface{}{"jsonrpc": "2.0", "id": id, "result": map[string]interface{}{
+				"protocolVersion": "2024-11-05",
+				"capabilities":    map[string]interface{}{"tools": map[string]interface{}{"listChanged": false}},
+				"serverInfo":      map[string]interface{}{"name": RepoName, "version": Version},
+			}})
+		case "ping":
+			_ = enc.Encode(map[string]interface{}{"jsonrpc": "2.0", "id": id, "result": map[string]interface{}{}})
 		case "tools/list":
-			result = map[string]interface{}{"tools": []map[string]interface{}{{"name": "ragflow_datasets", "description": "List knowledge base datasets"}, {"name": "ragflow_chat", "description": "Chat with a RAGFlow knowledge base"}}}
+			_ = enc.Encode(map[string]interface{}{"jsonrpc": "2.0", "id": id, "result": map[string]interface{}{"tools": toolSpecs()}})
 		case "tools/call":
 			params, _ := msg["params"].(map[string]interface{})
 			toolName, _ := params["name"].(string)
 			args, _ := params["arguments"].(map[string]interface{})
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-			result = handleStdioTool(ctx, client, toolName, args)
+			out, err := callTool(ctx, client, toolName, args)
 			cancel()
+			if err != nil {
+				_ = enc.Encode(map[string]interface{}{"jsonrpc": "2.0", "id": id, "result": map[string]interface{}{
+					"content": []map[string]interface{}{{"type": "text", "text": err.Error()}}, "isError": true,
+				}})
+				continue
+			}
+			data, _ := json.Marshal(out)
+			_ = enc.Encode(map[string]interface{}{"jsonrpc": "2.0", "id": id, "result": map[string]interface{}{
+				"content": []map[string]interface{}{{"type": "text", "text": string(data)}},
+			}})
 		default:
-			result = map[string]interface{}{"message": fmt.Sprintf("%s v%s ready", RepoName, Version)}
+			_ = enc.Encode(map[string]interface{}{"jsonrpc": "2.0", "id": id, "error": map[string]interface{}{"code": -32601, "message": "Method not found"}})
 		}
-		_ = enc.Encode(map[string]interface{}{"jsonrpc": "2.0", "id": id, "result": result})
-	}
-}
-
-func handleStdioTool(ctx context.Context, client *Client, toolName string, args map[string]interface{}) map[string]interface{} {
-	switch toolName {
-	case "ragflow_datasets":
-		result, err := client.req(ctx, "GET", "/api/datasets", nil)
-		if err != nil {
-			return map[string]interface{}{"content": []map[string]string{{"type": "text", "text": fmt.Sprintf("调用失败：%v", err)}}}
-		}
-		data, _ := json.Marshal(result)
-		return map[string]interface{}{"content": []map[string]string{{"type": "text", "text": string(data)}}}
-	case "ragflow_chat":
-		if args["dataset_id"] == nil { return map[string]interface{}{"content": []map[string]string{{"type": "text", "text": "缺少参数：dataset_id"}}} }
-		if args["question"] == nil { return map[string]interface{}{"content": []map[string]string{{"type": "text", "text": "缺少参数：question"}}} }
-		result, err := client.req(ctx, "POST", "/api/chats", map[string]interface{}{"dataset_id": args["dataset_id"], "question": args["question"]})
-		if err != nil {
-			return map[string]interface{}{"content": []map[string]string{{"type": "text", "text": fmt.Sprintf("调用失败：%v", err)}}}
-		}
-		data, _ := json.Marshal(result)
-		return map[string]interface{}{"content": []map[string]string{{"type": "text", "text": string(data)}}}
-	default:
-		return map[string]interface{}{"content": []map[string]string{{"type": "text", "text": fmt.Sprintf("不认识工具：%s", toolName)}}}
 	}
 }
